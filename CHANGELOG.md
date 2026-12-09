@@ -4,6 +4,12 @@ User-facing changes for TBH Companion releases. Update the **[Unreleased]** sect
 
 ## [Unreleased]
 
+## [1.30.1] - 2026-12-09
+
+### 物品栏
+
+- **修复「刷新价格后『立即出售』整列变空」**：Steam 新版市场页改为 SPA，不再内嵌 `Market_LoadOrderSpread`，按旧方式解析 `item_nameid` 失败、`itemordershistogram` 普遍返回 404，导致所有物品的求购价都抓不到。现在改用 `market/orderbook` 读取买盘（无需 `item_nameid`，并用同一物品的售价锚点把区域货币换算到显示货币），histogram 仅作回退。同时价格刷新不再用空值覆盖已缓存的求购价——本轮抓取失败时保留上一次成功的数据，「立即出售」列不会因一次失败的刷新而清空。
+
 ## [1.30.0] - 2026-11-16
 
 ### 物品栏

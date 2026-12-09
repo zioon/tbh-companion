@@ -102,7 +102,32 @@ materials/resources/soulstones.
 - Non-marketable items (not present in the catalog) get value 0 / "not
   marketable".
 
-### Buy orders: `market/itemordershistogram`
+### Buy orders: `market/orderbook` (primary since 2026-12) / `market/itemordershistogram` (legacy)
+
+**2026-12 变更：New Steam market pages are an SPA and no longer embed
+`Market_LoadOrderSpread`; `item_nameid` cannot be scraped and the bundled/user id map
+quickly goes stale, so `itemordershistogram` returns 404 for essentially every item.**
+The companion now reads buy orders from `market/orderbook`, which needs no
+`item_nameid`:
+
+```
+GET https://steamcommunity.com/market/orderbook?q=Load&qp=[3678970,"<hash>"]&currency=1&country=US
+```
+
+- Response: `data.data = { amtMaxBuyOrder, amtMinSellOrder, eCurrency, cBuyOrders,
+  rgCompactBuyOrders, cCompactSellOrders }`; `rgCompactBuyOrders` is a flat
+  `[priceMinor, quantity, ...]` array, highest price first.
+- `maxBuy == null` / empty `rgCompactBuyOrders` means the item genuinely has **no buy
+  orders** (not a fetch failure).
+- **`eCurrency` is session/region-locked** (from Hong Kong we always get `29` HKD even
+  with `currency=23` / `country=CN`). The companion converts to the display currency
+  using the **same item's `priceoverview` sell price as an anchor**:
+  `ratio = entry.lowest / orderbook.minSell`, then `buyOrder = maxBuy * ratio`. Fails
+  closed (keeps the previous cached value) when neither an anchor nor a cached ratio is
+  available.
+
+Legacy `itemordershistogram` (kept only as a fallback when the orderbook cannot provide
+an anchor):
 
 ```
 GET https://steamcommunity.com/market/itemordershistogram?norender=1&country=US&language=english&currency=<id>&item_nameid=<numeric>&two_factor=0
@@ -110,32 +135,23 @@ GET https://steamcommunity.com/market/itemordershistogram?norender=1&country=US&
 
 - Returns `highest_buy_order` / `buy_order_price` (buy side) and `lowest_sell_order` /
   `sell_order_price` (lowest listing — **not** 24h median or volume).
-- **Honors `currency` param** (unlike `orderbook`; see spike below).
-- Requires **`item_nameid`**. Bundled map: `data/steam_item_nameids.json` from tbh-data
-  `npm run build:steam-nameids` (legacy listing HTML via `Cookie: bMarketOptOut=1`).
-  Bundle is **partial** (gear **A** letters + materials); companion fills gaps at refresh
-  time with the same scrape (`SteamItemNameIdService` → `userData/steam_item_nameids.json`).
-  tbh-data `build:steam-nameids` should emit **A-only** gear hashes (non-A rows are stale).
-- Gear uses market hash suffix **A** only at refresh; `priceoverview` and histogram run on
-  that hash. After upgrading from multi-variant probing, **force refresh** (Inventory toolbar
-  or delete `userData/prices.<currency>.json`) to drop cached B–E rows.
+- Honors `currency` (unlike orderbook) but requires `item_nameid`.
+- `parseNameIdFromListingHtml` now also recognizes embedded `"item_nameid"` JSON and
+  `item_nameid = ...` assignments, for pages that still expose the id.
 - Set `Referer` to the item listing URL; throttle like `priceoverview`.
 
-**Companion refresh:** `priceoverview` (median + lowest + volume) then histogram when
-`item_nameid` is known. Market price column shows **both** median and lowest when they
+**Companion refresh:** `priceoverview` (median + lowest + volume) then
+`market/orderbook` buy side (histogram fallback). A failed buy-order fetch never wipes
+the previously cached buy order — the new entry inherits the old `buyOrder*` fields
+before the attempt. Market price column shows **both** median and lowest when they
 differ; list value / totals still prefer median via `pickMarketUnit`.
 
-### `market/orderbook` — spiked, not used (2026-06-14)
+### Historical note: `market/orderbook` spike (2026-06-14)
 
-```
-GET https://steamcommunity.com/market/orderbook?q=Load&qp=[3678970,"Wood"]
-```
-
-No `item_nameid`, but **`eCurrency` is session/region-locked** — not controllable like
-`priceoverview`. From Brazil, always `eCurrency: 7` (BRL) regardless of `currency` /
-`country` query params or `steamCountry=US` cookie. Default companion config is USD, so
-orderbook buy orders would not match sell prices from `priceoverview`. **Rejected** in
-favor of histogram + tbh-data nameid map.
+Previously rejected because `eCurrency` is session/region-locked and did not match
+`priceoverview` totals (from Brazil it always returned `eCurrency: 7` BRL regardless of
+`currency` / `country` / `steamCountry` cookie). Once the histogram path broke, the
+anchor-ratio conversion above made the orderbook usable again.
 
 ### TBH market fee (estimate)
 

@@ -14,7 +14,7 @@
 
 ### 流程图
 
-价格请求链路：marketHashName → priceoverview → 缓存 + 买单价（item_nameid → histogram）。
+价格请求链路：marketHashName → priceoverview → 缓存 + 买单价（market/orderbook；回退 item_nameid → histogram）。
 
 ```mermaid
 %% TBH flow diagram
@@ -39,12 +39,15 @@ flowchart LR
   QOk -- 是 --> CacheWrite[SteamMarketProvider.priceOneHash 写入价格缓存]
   QOk -- 否 --> Fail[reason/status 记录 counters.failed++]
   CacheWrite --> BuyOrder[attachBuyOrder 买单价]
-  BuyOrder --> NameId[SteamItemNameIdService.resolve item_nameid]
+  BuyOrder --> Orderbook[fetchSteamOrderbook market/orderbook + 售价锚点换算]
+  Orderbook --> BookOk{ok 且有换算比例?}
+  BookOk -- 是 --> Levels[parseCompactBuyLevels 买盘档位 → 目标货币]
+  BookOk -- 否 --> NameId[回退 SteamItemNameIdService.resolve item_nameid]
   NameId --> Histogram[fetchSteamBuyOrder itemordershistogram + Referer]
-  Histogram --> Levels[parseBuyOrderLevels buy_order_table / buy_order_graph]
+  Histogram --> Levels
   CacheWrite --> Persist[每 5 个新价格 persistPriceCache + cycle 结束写 fetchedUtc]
-  class Name,Fetch,Req,Parse,CacheWrite,BuyOrder,NameId,Histogram,Levels,Persist,Fail,Url,Cur,Proxy,Timeout,RetryAfter data
-  class QPrice,Q429,QOk dec
+  class Name,Fetch,Req,Parse,CacheWrite,BuyOrder,Orderbook,Levels,NameId,Histogram,Persist,Fail,Url,Cur,Proxy,Timeout,RetryAfter data
+  class QPrice,Q429,QOk,BookOk dec
 ```
 
 ### 8.1 Steam Market price 请求链路
@@ -70,6 +73,7 @@ flowchart LR
 #### price cache 写入
 
 - `SteamMarketProvider.priceOneHash(name, counters, opts)` 调 `fetchSteamPrice`，成功时 `cache.prices[name] = entry`，再调 `attachBuyOrder`。
+- **刷新不丢求购价**：新 entry 在调用 `attachBuyOrder` 前先继承缓存中上一次成功抓取的 `buyOrder*` 字段（`buyOrderFetched === true` 时）；本轮抓取成功会覆盖，失败（orderbook/histogram 请求失败、无法换算货币）则保留旧值。`buyOrderCheckUtc` 只在成功时更新，失败时保留旧时间，下一轮仍会重试。这样一次失败的价格刷新不会把「立即出售」列清空。
 - 每 5 个新价格 `persistPriceCache`。
 - cycle 结束 `cache.fetchedUtc = new Date().toISOString()` + `persistPriceCache`。
 
@@ -85,7 +89,22 @@ flowchart LR
 - `sellerProceedsFromBuyerPrice(buyerPrice, rates)` = `max(buyerPrice - sellerFees(buyerPrice), minPayoutMajor)`——费用按售价直接扣除，收款保底 0.01；**不再使用二分搜索逆向**，因为费用直接基于售价计算。
 - `aggregateSellerProceeds(lines, rates)`：多行累加 `{ grossTotal, netTotal, feeTotal }`，`netTotal = Σ sellerProceedsFromBuyerPrice(buyerUnitPrice) * count`，`feeTotal = grossTotal - netTotal`。
 
-### 8.3 steamBuyOrderApi（买单价，`app/src/main/services/steamBuyOrderApi.ts`）
+### 8.3 求购价数据源（`app/src/main/services/steamOrderbookApi.ts` 首选，`steamBuyOrderApi.ts` 回退）
+
+#### 8.3.1 market/orderbook（首选）
+
+`fetchSteamOrderbook(marketHashName)`：
+
+- URL：`https://steamcommunity.com/market/orderbook?q=Load&qp=<encodeURIComponent(JSON.stringify([3678970, hash]))>&currency=1&country=US`
+- headers 仅 `User-Agent` + 30s 超时 + 代理；**不需要 `item_nameid`**。
+- 响应结构：`data.data = { amtMaxBuyOrder, amtMinSellOrder, eCurrency, cBuyOrders, rgCompactBuyOrders, rgCompactSellOrders }`。
+- `parseCompactBuyLevels(raw)`：把扁平数组 `[priceMinor, quantity, priceMinor, quantity, ...]` 转成 `{ price, quantity }[]` 并按价格降序；剔除 malformed 项。
+- 返回 `{ ok, status, eCurrency, maxBuy, minSell, buyLevels, retryAfterMs? }`；`maxBuy == null` 表示该物品确实没有买盘（不是抓取失败）。
+- **区域货币问题**：`eCurrency` 由会话/IP 区域锁定，`currency`/`country` 参数无法改变（例如请求 `currency=1&country=US` 仍返回 `eCurrency=29` HKD）。价格数值是该区域货币的最小单位，需换算到目标货币后才能入库。
+
+**换算**（`SteamMarketProvider.orderbookRatioFor` / `applyOrderbook`）：用同一物品本次 `priceoverview` 的售价（`entry.lowest ?? entry.median`，目标货币）与订单簿最低卖价 `minSell` 之比得到比例 `ratio`，把 `maxBuy` 与 `buyLevels[].price` 等比换算后四舍五入到目标货币精度（JPY/KRW 取整，其余 2 位）；缓存最近一次 `{ eCurrency, ratio }`，供没有售价锚点的物品复用（区域币种在进程内不会中途变化；切币时清空）。无锚点且无缓存比例时不写入（保留旧值/空），避免错币。
+
+#### 8.3.2 itemordershistogram（回退）
 
 `fetchSteamBuyOrder(itemNameId, marketHashName, currency)`：
 
@@ -93,17 +112,19 @@ flowchart LR
 - headers: `User-Agent` + `Referer: https://steamcommunity.com/market/listings/<appId>/<hash>`（Steam 反爬要求 Referer）。
 - 30s 超时 + 代理。
 - `parseBuyOrderLevels(data)`：优先用 `buy_order_table`，回退到 `buy_order_graph`（cumulative 数组 diff 出每档 quantity）。
+- `rawBuyOrder` 优先取 `buy_order_price`，缺失时回退订单簿首档 `buy_order_table[0].price`。
 - `buyOrderQuantity` = 最高价的 quantity。
+- **现状**：新版 Steam 市场页为 SPA，`item_nameid` 已无法从 listing HTML 解析，旧缓存/内置 nameid 也大量失效，该接口普遍返回 404。因此 `attachBuyOrder` 仅在其为 orderbook 无法提供换算锚点等情况下回退调用；`!ok` 时不写缓存、保留继承的旧求购价。
 
 ### 8.4 steamItemNameId（item_nameid 查询，`app/src/main/services/steamItemNameId.ts`）
 
-`item_nameid` 是 Steam 内部 ID（不是 market_hash_name），histogram 接口必需。Steam 不提供直接 API，只能从 listing HTML 抓。
+`item_nameid` 是 Steam 内部 ID（不是 market_hash_name），histogram 接口必需。Steam 不提供直接 API，只能从 listing HTML 抓；**新版 SPA 页面已不再包含该 ID**，此路径只作为 histogram 回退的前置条件。
 
 `SteamItemNameIdService`：
 
 - **两层缓存**：`bundled: Record<hash, nameId>`（CI 预生成）+ `userCache`（`userData/steam_item_nameids.json`，运行时新解析的写入）。
 - `getSync(hash)`：先查 userCache，再查 bundled。
-- `resolve(hash)`：缓存命中直接返回；否则 fetch listing HTML，正则 `Market_LoadOrderSpread\(\s*(\d+)` 抓 nameId；429 → `{ ok: false, status: 429, retryAfterMs }`；其他失败不写缓存。
+- `resolve(hash)`：缓存命中直接返回；否则 fetch listing HTML，按 `LISTING_NAMEID_PATTERNS` 依次匹配 `Market_LoadOrderSpread(...)`、`"item_nameid": ...`、`item_nameid = ...`；429 → `{ ok: false, status: 429, retryAfterMs }`；其他失败不写缓存。
 - **单例**：`getSteamItemNameIdService()` 全局共享，避免 `SteamMarketProvider` 和 `LookupPricePollingService` 重复抓 nameid。
 
 ### 8.5 proxyResolver（代理配置，`app/src/main/services/proxyResolver.ts`）
@@ -125,7 +146,7 @@ undici 的 `fetch` 不读 Windows 系统代理（只读 `HTTPS_PROXY`/`HTTP_PROX
 - 缺失/不可解析 → undefined。
 - `MAX_RETRY_AFTER_MS = 5 * 60 * 1000`：防 Steam 异常值 stall 整个 refresh。
 
-**消费方**：`steamPriceApi.fetchSteamPrice`、`steamBuyOrderApi.fetchSteamBuyOrder`、`steamItemNameId.resolve`。`SteamMarketProvider.priceOneHash` / `attachBuyOrder` 把 `retryAfterMs` 透传到 `fetchAllTargets`，与指数退避取较大值。
+**消费方**：`steamPriceApi.fetchSteamPrice`、`steamOrderbookApi.fetchSteamOrderbook`、`steamBuyOrderApi.fetchSteamBuyOrder`、`steamItemNameId.resolve`。`SteamMarketProvider.priceOneHash` / `attachBuyOrder` 把 `retryAfterMs` 透传到 `fetchAllTargets`，与指数退避取较大值。
 
 ### 8.7 近期市场交易额统计（Market 页）
 
