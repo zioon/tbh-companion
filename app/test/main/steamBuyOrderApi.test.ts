@@ -81,6 +81,24 @@ describe("fetchSteamBuyOrder", () => {
     ]);
   });
 
+  it("falls back to the order-book display price when buy_order_price is absent", async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: 1,
+        highest_buy_order: "300",
+        buy_order_table: [{ price: "$3.00", quantity: "2" }],
+      }),
+    });
+
+    const { fetchSteamBuyOrder } = await import("../../src/main/services/steamBuyOrderApi");
+    const result = await fetchSteamBuyOrder(123, "Iron Ingot", "USD");
+
+    expect(result.buyOrder).toBeCloseTo(3);
+    expect(result.rawBuyOrder).toBe("$3.00");
+  });
+
   it("returns not ok when histogram success code is not 1", async () => {
     fetchMock.mockResolvedValue({
       ok: true,

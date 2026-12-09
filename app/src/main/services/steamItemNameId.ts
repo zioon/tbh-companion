@@ -14,7 +14,13 @@ const log = createLogger("market");
 
 /** Legacy market HTML (embeds Market_LoadOrderSpread); beta SPA omits item_nameid. */
 const MARKET_OPT_OUT_COOKIE = "bMarketOptOut=1";
-const LISTING_NAMEID_RE = /Market_LoadOrderSpread\s*\(\s*(\d+)/;
+// 新/旧版市场页可能把 nameid 放在不同位置：legacy 脚本调用、内嵌 JSON 字段等。
+// 依顺序尝试，命中即用，避免页面模板变化后整体解析失败。
+const LISTING_NAMEID_PATTERNS: readonly RegExp[] = [
+  /Market_LoadOrderSpread\s*\(\s*(\d+)/,
+  /"item_nameid"\s*:\s*"?(\d+)/i,
+  /item_nameid\s*[:=]\s*["']?(\d+)/i,
+];
 
 export type NameIdResolveResult =
   | { ok: true; nameId: number; status: number }
@@ -96,8 +102,11 @@ if (typeof app !== "undefined" && typeof app.on === "function") {
 }
 
 export function parseNameIdFromListingHtml(html: string): number | null {
-  const match = html.match(LISTING_NAMEID_RE);
-  return match ? Number(match[1]) : null;
+  for (const pattern of LISTING_NAMEID_PATTERNS) {
+    const match = html.match(pattern);
+    if (match) return Number(match[1]);
+  }
+  return null;
 }
 
 export class SteamItemNameIdService {

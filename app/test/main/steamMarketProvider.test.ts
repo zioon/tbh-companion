@@ -19,14 +19,11 @@ vi.mock("../../src/main/services/steamPriceApi", () => ({
 }));
 
 vi.mock("../../src/main/services/steamBuyOrderApi", () => ({
-  fetchSteamBuyOrder: vi.fn().mockResolvedValue({
-    ok: true,
-    status: 200,
-    buyOrder: 0.5,
-    rawBuyOrder: "$0.50",
-    buyOrderQuantity: 1,
-    buyOrderLevels: [{ price: 0.5, quantity: 1 }],
-  }),
+  fetchSteamBuyOrder: vi.fn(),
+}));
+
+vi.mock("../../src/main/services/steamOrderbookApi", () => ({
+  fetchSteamOrderbook: vi.fn(),
 }));
 
 vi.mock("../../src/main/services/steamItemNameId", () => ({
@@ -38,6 +35,8 @@ vi.mock("../../src/main/services/steamItemNameId", () => ({
 
 import { SteamMarketProvider } from "../../src/main/steamMarketProvider";
 import { priceCachePath } from "../../src/main/services/priceCache";
+import { fetchSteamBuyOrder } from "../../src/main/services/steamBuyOrderApi";
+import { fetchSteamOrderbook } from "../../src/main/services/steamOrderbookApi";
 
 const entry = {
   lowest: 1,
@@ -64,6 +63,25 @@ describe("SteamMarketProvider", () => {
   beforeEach(() => {
     userDataDir = mkdtempSync(join(tmpdir(), "tbh-market-"));
     fetchSteamPrice.mockReset();
+    vi.mocked(fetchSteamBuyOrder).mockReset();
+    vi.mocked(fetchSteamBuyOrder).mockResolvedValue({
+      ok: true,
+      status: 200,
+      buyOrder: 0.5,
+      rawBuyOrder: "$0.50",
+      buyOrderQuantity: 1,
+      buyOrderLevels: [{ price: 0.5, quantity: 1 }],
+    });
+    vi.mocked(fetchSteamOrderbook).mockReset();
+    vi.mocked(fetchSteamOrderbook).mockResolvedValue({
+      ok: true,
+      status: 200,
+      eCurrency: 1,
+      // 与 priceoverview 的售价同为 1，换算比例 = 1，便于断言目标货币金额。
+      maxBuy: 0.5,
+      minSell: 1,
+      buyLevels: [{ price: 0.5, quantity: 1 }],
+    });
     vi.useFakeTimers();
   });
 
@@ -205,6 +223,26 @@ describe("SteamMarketProvider", () => {
     expect(result.failed).toBe(0);
     const cached = provider.get("Boots (Legendary) A");
     expect(cached?.buyOrder).toBeCloseTo(0.5);
+    expect(cached?.buyOrderFetched).toBe(true);
+  });
+
+  it("keeps the previous buy order when a later refresh cannot re-fetch it", async () => {
+    fetchSteamPrice.mockImplementation(() => ({ ok: true, status: 200, entry: { ...entry } }));
+
+    const provider = new SteamMarketProvider("USD");
+    await runRefresh(provider, [mat("Item A")], { force: true });
+    expect(provider.get("Item A")?.buyOrder).toBeCloseTo(0.5);
+    expect(provider.get("Item A")?.rawBuyOrder).toBe("$0.50");
+
+    // 本轮 orderbook + histogram 都失败：旧求购价必须保留，
+    // 不能因为一次失败的价格刷新把「立即出售」列清空。
+    vi.mocked(fetchSteamOrderbook).mockResolvedValueOnce({ ok: false, status: 500 });
+    vi.mocked(fetchSteamBuyOrder).mockResolvedValueOnce({ ok: false, status: 404 });
+    await runRefresh(provider, [mat("Item A")], { force: true });
+
+    const cached = provider.get("Item A");
+    expect(cached?.buyOrder).toBeCloseTo(0.5);
+    expect(cached?.rawBuyOrder).toBe("$0.50");
     expect(cached?.buyOrderFetched).toBe(true);
   });
 

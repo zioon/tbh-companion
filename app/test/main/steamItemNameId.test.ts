@@ -32,6 +32,11 @@ describe("parseNameIdFromListingHtml", () => {
     ).toBe(176628565);
   });
 
+  it("parses embedded item_nameid JSON fields", () => {
+    expect(parseNameIdFromListingHtml('{"item_nameid":"176628565"}')).toBe(176628565);
+    expect(parseNameIdFromListingHtml("window.item_nameid = 176628565")).toBe(176628565);
+  });
+
   it("returns null when legacy embed is missing", () => {
     expect(parseNameIdFromListingHtml("<html>beta spa</html>")).toBeNull();
   });

@@ -372,8 +372,14 @@ function buildColumnDefs(
       render: (row, currency) => {
         if (!row.marketHashName) return "-";
         const empty = emptyBuyOrderDisplay(t, row);
-        if (row.buyOrderRaw) {
-          const display = formatRawMoney(row.buyOrderRaw, currency) ?? row.buyOrderRaw;
+        // Steam 的 histogram 在部分响应里只给数值字段 `highest_buy_order`，
+        // 没有本地化的 `buy_order_price` 文本。此时 raw 为空但 unit 有值，
+        // 仍需按货币格式化显示，不能误报「无求购单」。
+        const display =
+          (row.buyOrderRaw ? formatRawMoney(row.buyOrderRaw, currency) : null) ??
+          row.buyOrderRaw ??
+          (row.buyOrderUnit != null ? formatMoney(row.buyOrderUnit, currency) : null);
+        if (display != null) {
           return (
             <MarketListingLink hash={row.marketHashName} title={t("buyOrder.highestTitle")}>
               {display}

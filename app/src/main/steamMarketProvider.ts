@@ -12,8 +12,10 @@ import {
 } from "./services/priceCache";
 import { fetchSteamPrice, describeSteamPriceFailure } from "./services/steamPriceApi";
 import { fetchSteamBuyOrder } from "./services/steamBuyOrderApi";
+import { fetchSteamOrderbook, type OrderbookFetchResult } from "./services/steamOrderbookApi";
 import { getSteamItemNameIdService } from "./services/steamItemNameId";
 import { FRESH_TTL_MS } from "./services/steamMarketConstants";
+import { formatMoney } from "../core/steamPrice";
 import { createLogger } from "./log";
 
 export { FRESH_TTL_MS };
@@ -116,6 +118,12 @@ export class SteamMarketProvider {
   private cache: PriceCache;
   private running = false;
   private cancelled = false;
+  /**
+   * `market/orderbook` 用区域货币返回价格；用同一物品的 priceoverview 售价与
+   * 订单簿最低卖价之比换算到目标货币。缓存最近一次比例，供没有售价锚点的
+   * 物品复用（同一进程内区域货币不会中途变化）。
+   */
+  private orderbookRatio: { eCurrency: number | null; ratio: number } | null = null;
 
   constructor(currency: string) {
     this.currency = currency.toUpperCase();
@@ -127,6 +135,7 @@ export class SteamMarketProvider {
     if (next === this.currency) return;
     this.currency = next;
     this.cache = loadPriceCache(next);
+    this.orderbookRatio = null;
   }
 
   /** Reload in-memory cache after price files were deleted from disk. */
@@ -432,6 +441,20 @@ export class SteamMarketProvider {
         return { kind: "advance" };
       }
 
+      // 本轮 priceoverview 会生成一个不带求购价的全新 entry。先继承上一次成功
+      // 抓取的求购价数据：attachBuyOrder 成功时会覆盖；失败（orderbook/histogram
+      // 请求失败、无法换算货币）时保留旧值，避免一次失败的价格刷新把
+      // 「立即出售」列清空。
+      const previous = this.cache.prices[name];
+      if (previous?.buyOrderFetched === true) {
+        entry.buyOrder = previous.buyOrder;
+        entry.rawBuyOrder = previous.rawBuyOrder;
+        entry.buyOrderQuantity = previous.buyOrderQuantity ?? null;
+        entry.buyOrderLevels = previous.buyOrderLevels ?? null;
+        entry.buyOrderFetched = true;
+        entry.buyOrderCheckUtc = previous.buyOrderCheckUtc;
+      }
+
       const buyStep = await this.attachBuyOrder(name, entry);
       if (buyStep.kind === "retry") return buyStep;
 
@@ -463,7 +486,21 @@ export class SteamMarketProvider {
 
   private async attachBuyOrder(name: string, entry: PriceEntry): Promise<FetchStep> {
     const checkedUtc = new Date().toISOString();
-    entry.buyOrderCheckUtc = checkedUtc;
+
+    // 首选 `market/orderbook`：新版 Steam 市场页已不再提供 item_nameid，
+    // 旧的 histogram 路径会整体 404，orderbook 不需要 nameid 且直接带买盘。
+    const book = await fetchSteamOrderbook(name);
+    if (book.status === 429) {
+      return { kind: "retry", retryAfterMs: book.retryAfterMs };
+    }
+    if (book.ok) {
+      const ratio = this.orderbookRatioFor(entry, book);
+      if (ratio != null) {
+        this.applyOrderbook(entry, book, ratio, checkedUtc);
+        return { kind: "advance" };
+      }
+      // 没有可用的货币换算锚点（既无售价也无历史比例）时才回退旧路径。
+    }
 
     const nameIdService = getSteamItemNameIdService();
     const resolved = await nameIdService.resolve(name);
@@ -479,12 +516,55 @@ export class SteamMarketProvider {
     }
     if (!buy.ok) return { kind: "advance" };
 
+    // 仅在成功时记为「已抓取」。失败时保留继承来的旧 buyOrder 与旧检查时间，
+    // 让下一轮刷新仍会重试，而不是把旧值当成新鲜数据或在 UI 里显示成空。
+    entry.buyOrderCheckUtc = checkedUtc;
     entry.buyOrderFetched = true;
     entry.buyOrder = buy.buyOrder ?? null;
     entry.rawBuyOrder = buy.rawBuyOrder ?? null;
     entry.buyOrderQuantity = buy.buyOrderQuantity ?? null;
     entry.buyOrderLevels = buy.buyOrderLevels ?? null;
     return { kind: "advance" };
+  }
+
+  /** 用订单簿最低卖价与 priceoverview 售价的比值，把区域货币换算到目标货币。 */
+  private orderbookRatioFor(entry: PriceEntry, book: OrderbookFetchResult): number | null {
+    const anchor = entry.lowest ?? entry.median;
+    if (anchor != null && anchor > 0 && book.minSell != null && book.minSell > 0) {
+      const ratio = anchor / book.minSell;
+      this.orderbookRatio = { eCurrency: book.eCurrency ?? null, ratio };
+      return ratio;
+    }
+    const cached = this.orderbookRatio;
+    if (
+      cached &&
+      (book.eCurrency == null || cached.eCurrency == null || cached.eCurrency === book.eCurrency)
+    ) {
+      return cached.ratio;
+    }
+    return null;
+  }
+
+  /** 把 orderbook 的买盘换算为目标货币后写入 entry。 */
+  private applyOrderbook(
+    entry: PriceEntry,
+    book: OrderbookFetchResult,
+    ratio: number,
+    checkedUtc: string,
+  ): void {
+    const digits = this.currency === "JPY" || this.currency === "KRW" ? 0 : 2;
+    const convert = (value: number): number => Number((value * ratio).toFixed(digits));
+
+    entry.buyOrderCheckUtc = checkedUtc;
+    entry.buyOrderFetched = true;
+    entry.buyOrder = book.maxBuy == null ? null : convert(book.maxBuy);
+    entry.rawBuyOrder = entry.buyOrder == null ? null : formatMoney(entry.buyOrder, this.currency);
+    entry.buyOrderLevels =
+      book.buyLevels?.map((level) => ({
+        price: convert(level.price),
+        quantity: level.quantity,
+      })) ?? null;
+    entry.buyOrderQuantity = book.buyLevels?.[0]?.quantity ?? null;
   }
 
   private emitProgress(

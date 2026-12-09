@@ -112,7 +112,11 @@ export async function fetchSteamBuyOrder(
   };
   if (data.success !== 1) return { ok: false, status: res.status };
 
-  const rawBuyOrder = data.buy_order_price?.trim() || null;
+  // `buy_order_price` 是本地化的展示文本，但部分响应只带数值字段
+  // `highest_buy_order`。此时退回订单簿首档的展示价格，避免 raw 为空而让
+  // 上层误显示成「无求购单」。
+  const rawBuyOrder =
+    data.buy_order_price?.trim() || data.buy_order_table?.[0]?.price?.trim() || null;
   const fromText = parseMoney(rawBuyOrder);
   const fromMinor = parseMinorUnits(data.highest_buy_order ?? null);
   const buyOrder = fromText ?? fromMinor;
